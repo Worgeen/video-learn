@@ -1,5 +1,23 @@
-import sys, os, hashlib, subprocess, math, shutil, tempfile
+import sys, os, json, hashlib, subprocess, math, shutil, tempfile
 from pathlib import Path
+
+# Settings: ~/.claude/video-learn.json (written by the skill after the user agrees),
+# overridable by env vars. Loaded before the heavy imports so hf_home takes effect.
+CONFIG_PATH = Path(os.environ.get("VLEARN_CONFIG") or Path.home() / ".claude" / "video-learn.json")
+try:
+    CFG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    CFG = {}
+
+
+def setting(env, key, default=None):
+    return os.environ.get(env) or CFG.get(key) or default
+
+
+if setting("HF_HOME", "hf_home"):
+    os.environ["HF_HOME"] = setting("HF_HOME", "hf_home")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
 from xml.sax.saxutils import escape
 from PIL import Image, ImageDraw
 from scenedetect import open_video, SceneManager
@@ -7,14 +25,15 @@ from scenedetect.detectors import ContentDetector
 from faster_whisper import WhisperModel
 from rapidocr_onnxruntime import RapidOCR
 
-# Output root: VLEARN_OUT env var if set, else the OS temp folder.
-OUT_ROOT = Path(os.environ.get("VLEARN_OUT") or tempfile.gettempdir()).resolve()
-WHISPER_MODEL = os.environ.get("VLEARN_WHISPER_MODEL", "small")
-FFMPEG = shutil.which("ffmpeg") or next(
-    (p for p in [os.environ.get("VLEARN_FFMPEG"), r"E:\Programas\ffmpeg\bin\ffmpeg.exe"]
-     if p and Path(p).is_file()), None)
-MAX_HEIGHT = int(os.environ.get("VLEARN_MAX_HEIGHT", "720"))
-KNOWLEDGE_ROOT = Path(os.environ.get("VLEARN_KNOWLEDGE") or r"D:\Conhecimento\videos")
+# Work folder (temporary files); defaults to the OS temp folder.
+OUT_ROOT = Path(setting("VLEARN_OUT", "work_dir") or tempfile.gettempdir()).expanduser().resolve()
+WHISPER_MODEL = setting("VLEARN_WHISPER_MODEL", "whisper_model", "small")
+_ff = setting("VLEARN_FFMPEG", "ffmpeg")
+FFMPEG = (_ff if _ff and (Path(_ff).is_file() or shutil.which(_ff)) else None) or shutil.which("ffmpeg")
+MAX_HEIGHT = int(setting("VLEARN_MAX_HEIGHT", "max_height", 720))
+# Permanent notes folder; defaults to ~/Documents/video-learn.
+KNOWLEDGE_ROOT = Path(setting("VLEARN_KNOWLEDGE", "notes_dir")
+                      or Path.home() / "Documents" / "video-learn").expanduser()
 
 
 def secs(tc):
@@ -91,7 +110,7 @@ def download(url, out_dir):
 
 def main(source):
     if not FFMPEG:
-        sys.exit("ERROR: ffmpeg not found on PATH.")
+        sys.exit("ERROR: ffmpeg not found. Set \"ffmpeg\" in ~/.claude/video-learn.json or add it to PATH.")
     meta = None
     key = source.strip() if is_url(source) else str(Path(source).resolve())
     if not is_url(source) and not Path(key).is_file():

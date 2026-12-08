@@ -5,20 +5,52 @@ description: Extract maximum context, pacing, audio, and visual details from any
 
 # Token-Minimal Video Ingestion Protocol
 
-Never inspect raw video files or load dozens of individual frames. Always follow this exact 3-step progressive pipeline:
+`<SKILL_DIR>` below is this skill's base directory (the folder holding this SKILL.md). Run commands with the Bash tool (Git Bash on Windows). Talk to the user in their language.
+
+## Hard rules
+- **Never install, update or download software, packages or models yourself**, not even with the user's general approval of the task. When something is missing, tell the user what it is and the command they can run; they run it.
+- **Ask before checking the computer.** Before the first requirements check, get the user's yes. Checking means only: looking for Python and ffmpeg, and asking Python which packages it has. Look nowhere else.
+- Never read browser cookies unless the user agrees in this conversation (see "If a download fails").
+
+## Step 0: Setup (only when needed)
+The settings file is `~/.claude/video-learn.json`. Read it. If it exists and has `"python"`, go to Step 1.
+
+Otherwise, before checking anything, ask the user, for example: "To watch videos I need Python 3.9+, ffmpeg and a few Python packages. Can I check whether your computer has them? I will only look, I won't install anything." If they say no, stop and explain that the skill cannot run without them.
+
+If they say yes:
+1. Find Python: try `python3 --version`, `python --version`, then (Windows) `py -3 --version`. Stop at the first that prints a version. If none works, tell the user Python 3.9+ is missing (python.org) and stop.
+2. Run `"<PYTHON>" "<SKILL_DIR>/scripts/check.py"`, where `<PYTHON>` is the full path of that interpreter (get it with `<cmd> -c "import sys; print(sys.executable)"`). It only reads, and prints each item and `STATUS: ok` or `STATUS: missing`.
+3. If anything is `MISSING`: show the user the list, explain each item in one line, and give the commands to fix it (the `SUGGEST_PIP` line for packages; for ffmpeg: ffmpeg.org, `winget install ffmpeg` on Windows, `brew install ffmpeg` on macOS, `sudo apt install ffmpeg` on Linux). Ask whether they already have a Python environment (venv) or ffmpeg somewhere else; if they give a path, re-run step 2 with that Python, or with `--ffmpeg "<path>"`. Do not run the install commands. Stop until they say it is done, then check again.
+4. When `STATUS: ok`, ask:
+   - where to save the permanent notes (default `~/Documents/video-learn`);
+   - and warn that the first transcription downloads a speech model (Whisper "small", about 500 MB) once. This is the only download the script makes besides the video itself; if they refuse, stop.
+5. Write `~/.claude/video-learn.json`. Use forward slashes; omit any key they left at the default:
+   ```json
+   {
+     "python": "<full path of the Python that passed>",
+     "ffmpeg": "<path, only if not on PATH>",
+     "notes_dir": "<notes folder>",
+     "work_dir": "<temporary folder, default: system temp>",
+     "hf_home": "<where the speech model is stored, default: ~/.cache/huggingface>",
+     "whisper_model": "small"
+   }
+   ```
+   Tell the user the file exists and that they can edit or delete it to redo the setup.
+
+If Step 1 later fails with `ModuleNotFoundError` or `ffmpeg not found`, the setup changed: tell the user, and offer to check again (asking first, as above).
 
 ## Step 1: Run Local Compression
-`<SKILL_DIR>` is this skill's base directory (the folder holding this SKILL.md). Execute the pre-processor script on the target video file path or URL (Bash tool / Git Bash). Always quote the argument (URLs contain `&` and `?`):
+Never inspect raw video files or load dozens of individual frames. Run the pre-processor on the video path or URL, with `<PYTHON>` from the settings file. Always quote the argument (URLs contain `&` and `?`):
 ```bash
-HF_HOME="D:/Dev/cache/huggingface" HF_HUB_DISABLE_SYMLINKS_WARNING=1 VLEARN_OUT="D:/Dev/cache/vlearn" "D:/Dev/venvs/video-learn/Scripts/python.exe" "<SKILL_DIR>/scripts/extract.py" "<VIDEO_PATH_OR_URL>"
+"<PYTHON>" "<SKILL_DIR>/scripts/extract.py" "<VIDEO_PATH_OR_URL>"
 ```
-It prints `READY: <OUT_DIR>/manifest.xml`, `OUT_DIR: <OUT_DIR>` (`<OUT_DIR>` = `D:/Dev/cache/vlearn/vlearn_<hash>`) and `KNOWLEDGE_DIR: <KDIR>` (permanent folder `D:/Conhecimento/videos/<title> - @<handle>`, holding copies of manifest.xml and the grids). Use those exact printed paths below. A `WARN: transcription skipped` line means the video has no usable audio; continue with the rest.
+It prints `READY: <OUT_DIR>/manifest.xml`, `OUT_DIR: <OUT_DIR>` and `KNOWLEDGE_DIR: <KDIR>` (permanent folder `<notes_dir>/<title> - @<handle>`, holding copies of manifest.xml and the grids). Use those exact printed paths below. A `WARN: transcription skipped` line means the video has no usable audio; continue with the rest.
 
 For a URL, the video is downloaded (max 720p) to `<OUT_DIR>/source.mp4` first; it is replaced on the next run of the same URL.
 
 ### If a download fails
-- Instagram/private/age-restricted ("login required", "rate-limit", "empty media response"): re-run with login cookies by adding `VLEARN_COOKIES_BROWSER=firefox` (or `edge` / `chrome`) before the command. Chrome/Edge must be fully closed for cookie reading to work; Firefox works while open. Alternatively `VLEARN_COOKIES_FILE="D:/path/cookies.txt"` (Netscape format). Tell the user which browser must be logged in to the site.
-- "Unsupported URL" or extractor errors: update the downloader with `PIP_CACHE_DIR="D:/Dev/cache/pip" "D:/Dev/venvs/video-learn/Scripts/python.exe" -m pip install -U yt-dlp`, then retry once.
+- Instagram/private/age-restricted ("login required", "rate-limit", "empty media response"): explain that the site wants a login, and ask whether you may use the login cookies of one of their browsers. Only if they agree, re-run with `VLEARN_COOKIES_BROWSER=firefox` (or `edge` / `chrome`) before the command. Chrome/Edge must be fully closed for this; Firefox works while open. Alternatively they can export a cookies file and you pass `VLEARN_COOKIES_FILE="<path>"` (Netscape format).
+- "Unsupported URL" or extractor errors: the downloader (yt-dlp) is probably outdated. Give the user the command `"<PYTHON>" -m pip install -U yt-dlp` to run themselves, then retry once after they say it is done.
 - Never try to download the video any other way.
 
 ## Step 2: Read the XML Manifest First
@@ -34,7 +66,7 @@ Read `<OUT_DIR>/manifest.xml` in full. It contains:
 - Only read an individual `<OUT_DIR>/frames/scene_XXX.jpg` if you need fine detail on one specific moment that is unclear from the XML + grid.
 
 ## Step 4: Save the Knowledge Note (always)
-Write `<KDIR>/resumo.md` in Portuguese (overwrite if it exists; never delete other files in `<KDIR>`). It must stand alone, so it can be pasted or attached into another chat that has never seen the video. Fix obvious transcription mistakes (e.g. "cloud"/"clob" → Claude, "esquilos" → skills) and say so in one line. Template:
+Write `<KDIR>/resumo.md` in the user's language (overwrite if it exists; never delete other files in `<KDIR>`). It must stand alone, so it can be pasted or attached into another chat that has never seen the video. Fix obvious transcription mistakes (e.g. "cloud"/"clob" → Claude, "esquilos" → skills) and say so in one line. Template:
 
 ```markdown
 # <title>

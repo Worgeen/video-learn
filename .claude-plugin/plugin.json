@@ -1,6 +1,6 @@
 {
   "name": "video-learn",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Watch and learn from videos (local files or YouTube/Instagram/TikTok links) with few tokens: scene detection, transcription, OCR and contact sheets, plus a Portuguese summary note",
   "license": "MIT"
 }
