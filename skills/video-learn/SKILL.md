@@ -8,9 +8,9 @@ description: Extract maximum context, pacing, audio, and visual details from any
 Never inspect raw video files or load dozens of individual frames. Always follow this exact 3-step progressive pipeline:
 
 ## Step 1: Run Local Compression
-Execute the pre-processor script on the target video file path or URL (Bash tool / Git Bash). Always quote the argument (URLs contain `&` and `?`):
+`<SKILL_DIR>` is this skill's base directory (the folder holding this SKILL.md). Execute the pre-processor script on the target video file path or URL (Bash tool / Git Bash). Always quote the argument (URLs contain `&` and `?`):
 ```bash
-HF_HOME="D:/Dev/cache/huggingface" HF_HUB_DISABLE_SYMLINKS_WARNING=1 VLEARN_OUT="D:/Dev/cache/vlearn" "D:/Dev/venvs/video-learn/Scripts/python.exe" ~/.claude/skills/video-learn/scripts/extract.py "<VIDEO_PATH_OR_URL>"
+HF_HOME="D:/Dev/cache/huggingface" HF_HUB_DISABLE_SYMLINKS_WARNING=1 VLEARN_OUT="D:/Dev/cache/vlearn" "D:/Dev/venvs/video-learn/Scripts/python.exe" "<SKILL_DIR>/scripts/extract.py" "<VIDEO_PATH_OR_URL>"
 ```
 It prints `READY: <OUT_DIR>/manifest.xml`, `OUT_DIR: <OUT_DIR>` (`<OUT_DIR>` = `D:/Dev/cache/vlearn/vlearn_<hash>`) and `KNOWLEDGE_DIR: <KDIR>` (permanent folder `D:/Conhecimento/videos/<title> - @<handle>`, holding copies of manifest.xml and the grids). Use those exact printed paths below. A `WARN: transcription skipped` line means the video has no usable audio; continue with the rest.
 

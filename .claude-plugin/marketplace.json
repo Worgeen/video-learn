@@ -1,0 +1,5 @@
+{
+  "name": "video-learn",
+  "owner": { "name": "Worgeen" },
+  "plugins": [{ "name": "video-learn", "source": "./" }]
+}
