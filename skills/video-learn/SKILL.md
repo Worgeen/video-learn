@@ -9,11 +9,11 @@ description: Extract maximum context, pacing, audio, and visual details from any
 
 ## Hard rules
 - **Never install, update or download software, packages or models yourself**, not even with the user's general approval of the task. When something is missing, tell the user what it is and the command they can run; they run it.
-- **Ask before checking the computer.** Before the first requirements check, get the user's yes. Checking means only: looking for Python and ffmpeg, and asking Python which packages it has. Look nowhere else.
+- **Ask before checking the computer.** Before the first requirements check, get the user's yes. Checking means only: looking for Python and ffmpeg, and asking Python which packages it has. The graphics card (GPU) is a separate check that needs its own yes ([GPU.md](GPU.md)). Look nowhere else.
 - Never read browser cookies unless the user agrees in this conversation (see "If a download fails").
 
 ## Step 0: Setup (only when needed)
-The settings file is `~/.claude/video-learn.json`. Read it. If it exists and has `"python"`, go to Step 1.
+The settings file is `~/.claude/video-learn.json`. Read it. If it exists and has `"python"`, `"native_language"` and `"asr"`, go to Step 1. If it has `"python"` but lacks one of the other two, do only the matching part of step 4 below, update the file, then go to Step 1.
 
 Otherwise, before checking anything, ask the user, for example: "To watch videos I need Python 3.9+, ffmpeg and a few Python packages. Can I check whether your computer has them? I will only look, I won't install anything." If they say no, stop and explain that the skill cannot run without them.
 
@@ -22,12 +22,18 @@ If they say yes:
 2. Run `"<PYTHON>" "<SKILL_DIR>/scripts/check.py"`, where `<PYTHON>` is the full path of that interpreter (get it with `<cmd> -c "import sys; print(sys.executable)"`). It only reads, and prints each item and `STATUS: ok` or `STATUS: missing`.
 3. If anything is `MISSING`: show the user the list, explain each item in one line, and give the commands to fix it (the `SUGGEST_PIP` line for packages; for ffmpeg: ffmpeg.org, `winget install ffmpeg` on Windows, `brew install ffmpeg` on macOS, `sudo apt install ffmpeg` on Linux). Ask whether they already have a Python environment (venv) or ffmpeg somewhere else; if they give a path, re-run step 2 with that Python, or with `--ffmpeg "<path>"`. Do not run the install commands. Stop until they say it is done, then check again.
 4. When `STATUS: ok`, ask:
+   - their native language (`native_language`, e.g. `pt-BR`, `en`). Explain that transcripts and notes stay in the video's language, and that this language is used for the note's file name and whenever they ask for a translation;
    - where to save the permanent notes (default `~/Documents/video-learn`);
-   - and warn that the first transcription downloads a speech model (Whisper "small", about 500 MB) once. This is the only download the script makes besides the video itself; if they refuse, stop.
+   - whether they want faster, more accurate transcription on their graphics card. If yes, follow [GPU.md](GPU.md), which ends with `"asr": "auto"` and the whisper.cpp keys. If no, record `"asr": "faster-whisper"`;
+   - and warn that the first CPU transcription downloads a speech model (Whisper "small", about 500 MB) once. This is the only download the script makes besides the video itself; if they refuse, stop.
 5. Write `~/.claude/video-learn.json`. Use forward slashes; omit any key they left at the default:
    ```json
    {
      "python": "<full path of the Python that passed>",
+     "native_language": "<e.g. pt-BR>",
+     "asr": "auto or faster-whisper",
+     "whispercpp_bin": "<only with a GPU: full path of whisper-cli>",
+     "whispercpp_model": "<only with a GPU: full path of the ggml model>",
      "ffmpeg": "<path, only if not on PATH>",
      "notes_dir": "<notes folder>",
      "work_dir": "<temporary folder, default: system temp>",
@@ -44,7 +50,12 @@ Never inspect raw video files or load dozens of individual frames. Run the pre-p
 ```bash
 "<PYTHON>" "<SKILL_DIR>/scripts/extract.py" "<VIDEO_PATH_OR_URL>"
 ```
-It prints `READY: <OUT_DIR>/manifest.xml`, `OUT_DIR: <OUT_DIR>` and `KNOWLEDGE_DIR: <KDIR>` (permanent folder `<notes_dir>/<title> - @<handle>`, holding copies of manifest.xml and the grids). Use those exact printed paths below. A `WARN: transcription skipped` line means the video has no usable audio; continue with the rest.
+It prints `READY: <OUT_DIR>/manifest.xml`, `OUT_DIR: <OUT_DIR>` and `KNOWLEDGE_DIR: <KDIR>` (permanent folder `<notes_dir>/<title> - @<handle>`, holding copies of manifest.xml and the grids). Use those exact printed paths below. Other lines:
+- `ASR: <engine> <model> (<device>)`: which engine transcribed, e.g. `whisper.cpp ggml-medium (Vulkan)` or `faster-whisper small (CPU)`. The language is detected automatically.
+- `WARN: whisper.cpp failed (...)` or `WARN: whisper.cpp ... not found`: the GPU engine did not run and the CPU engine took over. Tell the user in one line; if it repeats, offer to check the GPU setup again ([GPU.md](GPU.md)).
+- `WARN: transcription skipped`: the video has no usable audio; continue with the rest.
+
+Every setting can also be given as an environment variable before the command, which wins over the file: `VLEARN_ASR` (`auto` | `whispercpp` | `faster-whisper`), `VLEARN_WHISPERCPP_BIN`, `VLEARN_WHISPERCPP_MODEL`, `VLEARN_WHISPERCPP_TIMEOUT` (seconds; default 120 + 1.5 × video length), `VLEARN_WHISPER_MODEL` (CPU model), `VLEARN_OUT`, `VLEARN_KNOWLEDGE`, `VLEARN_FFMPEG`, `HF_HOME`.
 
 For a URL, the video is downloaded (max 720p) to `<OUT_DIR>/source.mp4` first; it is replaced on the next run of the same URL.
 
@@ -66,27 +77,29 @@ Read `<OUT_DIR>/manifest.xml` in full. It contains:
 - Only read an individual `<OUT_DIR>/frames/scene_XXX.jpg` if you need fine detail on one specific moment that is unclear from the XML + grid.
 
 ## Step 4: Save the Knowledge Note (always)
-Write `<KDIR>/resumo.md` in the user's language (overwrite if it exists; never delete other files in `<KDIR>`). It must stand alone, so it can be pasted or attached into another chat that has never seen the video. Fix obvious transcription mistakes (e.g. "cloud"/"clob" → Claude, "esquilos" → skills) and say so in one line. Template:
+**Language:** write the note in the video's language (the `lang` attribute of `<video>` in the manifest), headings included, so it can be checked against the video. Name the file with the word for "summary" in the user's `native_language`: `resumo.md` (Portuguese), `summary.md` (English), `resumen.md` (Spanish), and so on; call it `<NOTE>` below. Translate only when the user explicitly asks, into their `native_language`: then write the translation as a second file, `<NOTE>` with the language code added (e.g. `resumo.pt-BR.md`), and keep the original. Talk to the user in their own language as usual.
+
+Write `<KDIR>/<NOTE>` (overwrite if it exists; never delete other files in `<KDIR>`). It must stand alone, so it can be pasted or attached into another chat that has never seen the video. Fix obvious transcription mistakes (e.g. "RayDisk" → Redis, "cloud" → Claude) and say so in one line. Template (translate the headings and labels into the video's language):
 
 ```markdown
 # <title>
-- **Autor:** <uploader> (@<handle>) · **Data:** <YYYY-MM-DD> · **Duração:** <m:ss>
+- **Author:** <uploader> (@<handle>) · **Date:** <YYYY-MM-DD> · **Length:** <m:ss>
 - **Link:** <url>
-- **Legenda do post:** <description, short>
+- **Post caption:** <description, short>
 
-## Resumo
+## Summary
 <3–6 sentences: what the video teaches and why it matters>
 
-## Pontos principais
+## Key points
 - <key idea / step / number, with timestamp [mm:ss]>
 
-## Conceitos e termos
+## Terms
 - **<term>:** <one-line explanation>
 
-## Como aplicar
+## How to apply
 - <concrete actions the viewer can take>
 
-## Transcrição (corrigida)
+## Transcript (corrected)
 <full spoken text, cleaned, grouped in short paragraphs with [mm:ss] markers>
 ```
-Then tell the user the folder path and that `resumo.md` is the file to attach in another chat.
+Then tell the user the folder path and that `<NOTE>` is the file to attach in another chat.
