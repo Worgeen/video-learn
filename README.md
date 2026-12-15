@@ -24,7 +24,7 @@ Na primeira transcrição pelo processador, o modelo de fala Whisper "small" (ce
 
 ## Placa de vídeo (opcional)
 
-Com o [whisper.cpp](https://github.com/ggml-org/whisper.cpp) instalado, a transcrição roda na placa de vídeo (AMD, Intel, NVIDIA ou Apple Silicon) e pode usar um modelo maior, que acerta mais nomes. A skill pede licença para ver a placa, sugere um modelo que cabe na memória dela e mostra os comandos para você rodar. Se a placa falhar, a transcrição volta sozinha para o processador. Detalhes em [GPU.md](skills/video-learn/GPU.md).
+Com o [whisper.cpp](https://github.com/ggml-org/whisper.cpp) instalado, a transcrição roda na placa de vídeo (AMD, Intel, NVIDIA ou Apple Silicon) e pode usar um modelo maior, que acerta mais nomes. A skill pede licença para ver a placa, recomenda um modelo de acordo com a marca e a memória dela, deixa você escolher e mostra os comandos para você rodar. Se a placa falhar, a skill avisa e pergunta se você quer continuar no processador ou tentar resolver. Detalhes em [GPU.md](skills/video-learn/GPU.md).
 
 ## Idioma
 

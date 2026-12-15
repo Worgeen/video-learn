@@ -14,6 +14,13 @@ def setting(env, key, default=None):
     return os.environ.get(env) or CFG.get(key) or default
 
 
+# The user makes these choices during setup (SKILL.md, Step 0). Stop before any work if one
+# is missing, so a first run cannot silently pick a speech model or engine for them.
+_missing = [k for k in ("python", "native_language", "asr") if not CFG.get(k)]
+if __name__ == "__main__" and _missing:
+    sys.exit(f"SETUP NEEDED: {CONFIG_PATH.as_posix()} lacks {', '.join(_missing)}. "
+             "Follow Step 0 of SKILL.md and let the user answer; environment variables do not replace it.")
+
 if setting("HF_HOME", "hf_home"):
     os.environ["HF_HOME"] = setting("HF_HOME", "hf_home")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -23,7 +30,7 @@ from PIL import Image, ImageDraw
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 from rapidocr_onnxruntime import RapidOCR
-from asr import build_glossary, transcribe
+from asr import GpuError, build_glossary, transcribe
 
 # Work folder (temporary files); defaults to the OS temp folder.
 OUT_ROOT = Path(setting("VLEARN_OUT", "work_dir") or tempfile.gettempdir()).expanduser().resolve()
@@ -107,7 +114,7 @@ def download(url, out_dir):
     return path, meta
 
 
-def main(source):
+def main(source, resume=False):
     if not FFMPEG:
         sys.exit("ERROR: ffmpeg not found. Set \"ffmpeg\" in ~/.claude/video-learn.json or add it to PATH.")
     meta = None
@@ -116,11 +123,18 @@ def main(source):
         sys.exit(f"ERROR: file not found: {key}")
     vid_hash = hashlib.md5(key.encode()).hexdigest()[:8]
     out_dir = OUT_ROOT / f"vlearn_{vid_hash}"
-    if out_dir.exists():
+    # --resume: reuse the video that a run stopped by a GPU failure already downloaded.
+    saved = out_dir / "resume.json"
+    saved_data = json.loads(saved.read_text(encoding="utf-8")) if resume and saved.is_file() else None
+    if saved_data and not Path(saved_data["video"]).is_file():
+        saved_data = None
+    if out_dir.exists() and not saved_data:
         shutil.rmtree(out_dir)  # avoid stale frames/grids from a previous run
     frames_dir = out_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
-    if is_url(source):
+    if saved_data:
+        vpath, meta = Path(saved_data["video"]), saved_data["meta"]
+    elif is_url(source):
         vpath, meta = download(source.strip(), out_dir)
     else:
         vpath = Path(key)
@@ -159,7 +173,7 @@ def main(source):
             "ocr": ocr_text
         })
 
-    # 3. Transcribe Audio: whisper.cpp on the GPU if set up, else faster-whisper on the CPU
+    # 3. Transcribe Audio: with the engine the user chose at setup. If the GPU engine fails, stop and ask
     #    (skipped gracefully if no audio). The glossary of names from the title, caption and
     #    on-screen text helps the model spell rare names; the language is auto-detected.
     transcript_segs, lang = [], ""
@@ -168,6 +182,12 @@ def main(source):
                                 meta["description"] if meta else "",
                                 [s["ocr"] for s in scenes_data])
         transcript_segs, lang = transcribe(vpath, out_dir, FFMPEG, setting, prompt)
+    except GpuError as e:
+        saved.write_text(json.dumps({"video": str(vpath), "meta": meta}), encoding="utf-8")
+        print(f"GPU FAILED: {e}\n"
+              "ASK THE USER: continue on the CPU, or try to fix the graphics card? "
+              "Then run the same command with --resume.", file=sys.stderr)
+        sys.exit(3)
     except Exception as e:  # NoAudio included: a video without sound is not an error
         print(f"WARN: transcription skipped ({type(e).__name__}: {e})", file=sys.stderr)
 
@@ -270,5 +290,5 @@ if __name__ == "__main__":
         except Exception:
             pass
     if len(sys.argv) < 2:
-        sys.exit("usage: extract.py <VIDEO_PATH_OR_URL>")
-    main(sys.argv[1])
+        sys.exit("usage: extract.py <VIDEO_PATH_OR_URL> [--resume]")
+    main(sys.argv[1], resume="--resume" in sys.argv[2:])
