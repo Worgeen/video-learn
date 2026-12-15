@@ -22,12 +22,11 @@ from xml.sax.saxutils import escape
 from PIL import Image, ImageDraw
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
-from faster_whisper import WhisperModel
 from rapidocr_onnxruntime import RapidOCR
+from asr import build_glossary, transcribe
 
 # Work folder (temporary files); defaults to the OS temp folder.
 OUT_ROOT = Path(setting("VLEARN_OUT", "work_dir") or tempfile.gettempdir()).expanduser().resolve()
-WHISPER_MODEL = setting("VLEARN_WHISPER_MODEL", "whisper_model", "small")
 _ff = setting("VLEARN_FFMPEG", "ffmpeg")
 FFMPEG = (_ff if _ff and (Path(_ff).is_file() or shutil.which(_ff)) else None) or shutil.which("ffmpeg")
 MAX_HEIGHT = int(setting("VLEARN_MAX_HEIGHT", "max_height", 720))
@@ -160,14 +159,16 @@ def main(source):
             "ocr": ocr_text
         })
 
-    # 3. Transcribe Audio with Faster-Whisper (skipped gracefully if no audio)
+    # 3. Transcribe Audio: whisper.cpp on the GPU if set up, else faster-whisper on the CPU
+    #    (skipped gracefully if no audio). The glossary of names from the title, caption and
+    #    on-screen text helps the model spell rare names; the language is auto-detected.
     transcript_segs, lang = [], ""
     try:
-        model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-        segments, info = model.transcribe(str(vpath), beam_size=3, vad_filter=True)
-        transcript_segs = list(segments)
-        lang = info.language or ""
-    except Exception as e:
+        prompt = build_glossary(meta["title"] if meta else "",
+                                meta["description"] if meta else "",
+                                [s["ocr"] for s in scenes_data])
+        transcript_segs, lang = transcribe(vpath, out_dir, FFMPEG, setting, prompt)
+    except Exception as e:  # NoAudio included: a video without sound is not an error
         print(f"WARN: transcription skipped ({type(e).__name__}: {e})", file=sys.stderr)
 
     # 4. Build 3x3 Tiled Contact Sheets (9 scenes = 1 image token cost)
