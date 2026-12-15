@@ -1,11 +1,12 @@
 """Speech-to-text for video-learn.
 
-Two engines, same output: a list of Seg(start, end, text) in seconds, plus the detected
+Three engines, same output: a list of Seg(start, end, text) in seconds, plus the detected
 language code.
-- whisper.cpp (whisper-cli): runs on the GPU (Vulkan, CUDA or Metal, depending on the build).
-- faster-whisper: runs on the CPU. Fallback, and the default when whisper.cpp is not set up.
+- whispercpp: whisper.cpp (whisper-cli) on AMD, Intel or Apple graphics (Vulkan or Metal).
+- cuda: faster-whisper on an NVIDIA card.
+- faster-whisper: on the CPU.
 
-Both get a short glossary (names and technical terms from the title, the post caption and
+All get a short glossary (names and technical terms from the title, the post caption and
 the on-screen text) so rare names such as "Redis" or "PostgreSQL" come out right.
 """
 import json
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import Counter, namedtuple
 from pathlib import Path
 
@@ -23,6 +25,10 @@ Seg = namedtuple("Seg", "start end text")
 
 class NoAudio(Exception):
     """The video has no audio stream that can be decoded."""
+
+
+class GpuError(Exception):
+    """The GPU engine the user chose did not work."""
 
 
 # ---------------------------------------------------------------- glossary prompt
@@ -116,19 +122,38 @@ def _whispercpp(video, work_dir, ffmpeg, cli, model, prompt, timeout_s):
     cmd = [cli, "-m", model, "-f", str(wav), "-l", "auto", "-bs", "3", "-oj", "-of", str(base)]
     if prompt:
         cmd += ["--prompt", prompt, "--carry-initial-prompt"]
+    # Read the log as it runs: without a usable card, whisper-cli silently goes on with the
+    # CPU, so stop it right there.
+    log, no_gpu, timed_out = [], False, threading.Event()
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                         encoding="utf-8", errors="replace")
+    timer = threading.Timer(timeout_s, lambda: (timed_out.set(), p.kill()))
+    timer.start()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout_s)
+        for line in p.stderr:
+            log.append(line.strip())
+            if "no GPU found" in line:
+                no_gpu = True
+                p.kill()
+                break
+        p.stderr.close()
+        p.wait()
     finally:
+        timer.cancel()
         wav.unlink(missing_ok=True)
+    if no_gpu:
+        raise RuntimeError("no usable graphics card found")
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(cmd[0], timeout_s)
     if p.returncode != 0:
-        last = [l for l in (p.stderr or "").splitlines() if l.strip()][-1:]
-        raise RuntimeError(f"whisper-cli exit {p.returncode}: {' '.join(last)}")
+        raise RuntimeError(f"whisper-cli exit {p.returncode}: {' '.join([l for l in log if l][-1:])}")
     data = json.loads(Path(f"{base}.json").read_text(encoding="utf-8"))
     segs = [Seg(t["offsets"]["from"] / 1000.0, t["offsets"]["to"] / 1000.0, t["text"].strip())
             for t in data.get("transcription", []) if t.get("text", "").strip()]
-    m = re.search(r"using (\w+?)\d* backend", p.stderr or "")
+    m = re.search(r"using (\w+?)\d* backend", "\n".join(log))
     device = m.group(1) if m and m.group(1).upper() not in ("CPU", "BLAS") else "CPU"
+    if device == "CPU":
+        raise RuntimeError("no usable graphics card found")
     return segs, (data.get("result") or {}).get("language") or "", device
 
 
@@ -140,54 +165,108 @@ def _faster_whisper(video, model_name, prompt):
     return [Seg(s.start, s.end, s.text.strip()) for s in segments], info.language or ""
 
 
-def _audio_seconds(video, ffmpeg):
-    """Duration from ffmpeg's banner (no ffprobe needed). 0 if unknown."""
+def _cuda_worker(video, model_name, prompt, out_json):
+    """Runs in its own process (see _cuda): a missing NVIDIA library can kill the process."""
+    import importlib.util
+    spec = importlib.util.find_spec("nvidia")  # pip packages nvidia-cublas-cu12, nvidia-cudnn-cu12
+    for root in (spec.submodule_search_locations if spec else []):
+        if os.name == "nt":
+            for d in Path(root).glob("*/bin"):
+                os.add_dll_directory(str(d))
+                os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
+        else:
+            import ctypes
+            for lib in [*Path(root).glob("cublas/lib/libcublas*.so*"), *Path(root).glob("cudnn/lib/libcudnn*.so*")]:
+                try:
+                    ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+    import ctranslate2
+    from faster_whisper import WhisperModel
+    if not ctranslate2.get_cuda_device_count():
+        raise RuntimeError("no NVIDIA GPU available")
+    supported = ctranslate2.get_supported_compute_types("cuda")
+    compute = next((c for c in ("int8_float16", "int8_float32", "int8") if c in supported), "default")
+    model = WhisperModel(model_name, device="cuda", compute_type=compute)
+    segments, info = model.transcribe(str(video), beam_size=3, vad_filter=True, hotwords=prompt or None)
+    data = {"language": info.language or "", "segments": [[s.start, s.end, s.text.strip()] for s in segments]}
+    Path(out_json).write_text(json.dumps(data), encoding="utf-8")
+
+
+def _cuda(video, work_dir, model_name, prompt, timeout_s):
+    out = Path(work_dir) / "cuda.json"
+    p = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--cuda-worker",
+                        str(video), model_name, prompt, str(out)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s)
+    if not out.is_file():  # judge by the result: CUDA can crash on exit after the work is done
+        last = [l.strip() for l in (p.stderr or "").splitlines() if l.strip()][-1:]
+        raise RuntimeError(" ".join(last) or f"process ended with code {p.returncode}")
+    data = json.loads(out.read_text(encoding="utf-8"))
+    return [Seg(*x) for x in data["segments"]], data["language"], "CUDA"
+
+
+def _probe(video, ffmpeg):
+    """(duration in seconds or 0, has audio), from ffmpeg's banner (no ffprobe needed)."""
     p = subprocess.run([ffmpeg, "-nostdin", "-i", str(video)], capture_output=True,
-                       text=True, errors="replace")
-    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr or "")
-    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+                       text=True, encoding="utf-8", errors="replace")
+    info = p.stderr or ""
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", info)
+    secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+    return secs, re.search(r"Stream #.*Audio:", info) is not None
 
 
 def transcribe(video, work_dir, ffmpeg, setting, prompt=""):
-    """Pick the engine from the settings and transcribe. Returns (segments, language).
+    """Transcribe with the engine the user chose. Returns (segments, language).
 
     setting(env, key, default) reads an env var or a key of ~/.claude/video-learn.json.
-    VLEARN_ASR / "asr": auto (default) | whispercpp | faster-whisper
-    VLEARN_WHISPERCPP_BIN / "whispercpp_bin", VLEARN_WHISPERCPP_MODEL / "whispercpp_model"
-    Raises NoAudio when the video has no usable audio.
+    VLEARN_ASR / "asr": auto or whispercpp (whisper.cpp) | cuda (NVIDIA) | faster-whisper (CPU)
+    Raises NoAudio when the video has no audio, and GpuError when a GPU engine fails: the
+    user decides between the CPU and fixing the GPU, so there is no silent switch.
     """
-    mode = (setting("VLEARN_ASR", "asr", "auto") or "auto").strip().lower()
-    cli_set = setting("VLEARN_WHISPERCPP_BIN", "whispercpp_bin")
-    model_set = setting("VLEARN_WHISPERCPP_MODEL", "whispercpp_model")
-    cli = None
-    if cli_set:
-        cli = str(Path(cli_set).expanduser()) if Path(cli_set).expanduser().is_file() else shutil.which(cli_set)
-    model = str(Path(model_set).expanduser()) if model_set and Path(model_set).expanduser().is_file() else None
-    fw_model = setting("VLEARN_WHISPER_MODEL", "whisper_model", "small")
+    secs, has_audio = _probe(video, ffmpeg)
+    if not has_audio:
+        raise NoAudio("the video has no audio stream")
+    mode = (setting("VLEARN_ASR", "asr", "faster-whisper") or "").strip().lower()
 
     if mode in ("auto", "whispercpp"):
-        if cli and model:
-            secs = _audio_seconds(video, ffmpeg)
-            timeout_s = float(setting("VLEARN_WHISPERCPP_TIMEOUT", "whispercpp_timeout", 0)
-                              or (120 + 1.5 * secs if secs else 1800))
-            try:
-                with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
-                    segs, lang, device = _whispercpp(video, tmp, ffmpeg, cli, model, prompt, timeout_s)
-                print(f"ASR: whisper.cpp {Path(model).stem} ({device})")
-                return segs, lang
-            except NoAudio:
-                raise
-            except subprocess.TimeoutExpired:
-                reason = f"took more than {timeout_s:.0f} s"
-            except Exception as e:  # noqa: BLE001 - any failure falls back to the CPU engine
-                reason = f"{type(e).__name__}: {e}"
-            print(f"WARN: whisper.cpp failed ({reason}); using faster-whisper on the CPU",
-                  file=sys.stderr)
-        elif mode == "whispercpp" or cli_set or model_set:
-            # Set up (or forced) but broken. Not set up at all in auto mode: silent CPU default.
-            missing = "program (whispercpp_bin)" if not cli else "model (whispercpp_model)"
-            print(f"WARN: whisper.cpp {missing} not found; using faster-whisper on the CPU",
-                  file=sys.stderr)
-    segs, lang = _faster_whisper(video, fw_model, prompt)
-    print(f"ASR: faster-whisper {fw_model} (CPU)")
+        cli_set = setting("VLEARN_WHISPERCPP_BIN", "whispercpp_bin") or ""
+        model_set = setting("VLEARN_WHISPERCPP_MODEL", "whispercpp_model") or ""
+        cli = shutil.which(str(Path(cli_set).expanduser())) if cli_set else None
+        model = Path(model_set).expanduser()
+        if not cli:
+            raise GpuError(f"whisper.cpp program not found (whispercpp_bin: {cli_set or 'not set'})")
+        if not model_set or not model.is_file():
+            raise GpuError(f"speech model not found (whispercpp_model: {model_set or 'not set'})")
+        timeout_s = float(setting("VLEARN_WHISPERCPP_TIMEOUT", "whispercpp_timeout", 0)
+                          or (120 + 1.5 * secs if secs else 1800))
+        name, run = model.stem, lambda tmp: _whispercpp(video, tmp, ffmpeg, cli, str(model), prompt, timeout_s)
+        label = "whisper.cpp"
+    elif mode == "cuda":
+        name = setting("VLEARN_CUDA_MODEL", "cuda_model", "medium")
+        # No limit by default: the first run also downloads the model.
+        timeout_s = float(setting("VLEARN_CUDA_TIMEOUT", "cuda_timeout", 0)) or None
+        run = lambda tmp: _cuda(video, tmp, name, prompt, timeout_s)
+        label = "faster-whisper"
+    elif mode == "faster-whisper":
+        name = setting("VLEARN_WHISPER_MODEL", "whisper_model", "small")
+        segs, lang = _faster_whisper(video, name, prompt)
+        print(f"ASR: faster-whisper {name} (CPU)")
+        return segs, lang
+    else:
+        raise GpuError(f"unknown engine \"asr\": {mode}")
+
+    try:
+        with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+            segs, lang, device = run(tmp)
+    except NoAudio:
+        raise
+    except subprocess.TimeoutExpired:
+        raise GpuError(f"{label} {name} took more than {timeout_s:.0f} s") from None
+    except Exception as e:  # noqa: BLE001 - whatever went wrong, the user decides what to do
+        raise GpuError(f"{label} {name}: {e}") from e
+    print(f"ASR: {label} {name} ({device})")
     return segs, lang
+
+
+if __name__ == "__main__" and len(sys.argv) == 6 and sys.argv[1] == "--cuda-worker":
+    _cuda_worker(*sys.argv[2:])

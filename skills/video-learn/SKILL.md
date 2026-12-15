@@ -9,7 +9,8 @@ description: Extract maximum context, pacing, audio, and visual details from any
 
 ## Hard rules
 - **Never install, update or download software, packages or models yourself**, not even with the user's general approval of the task. When something is missing, tell the user what it is and the command they can run; they run it.
-- **Ask before checking the computer.** Before the first requirements check, get the user's yes. Checking means only: looking for Python and ffmpeg, and asking Python which packages it has. The graphics card (GPU) is a separate check that needs its own yes ([GPU.md](GPU.md)). Look nowhere else.
+- **Ask before checking the computer.** Before the first requirements check, get the user's yes. Checking means only: looking for Python and ffmpeg, and asking Python which packages it has. The graphics card (GPU) is a separate check that needs its own yes ([GPU.md](GPU.md)). Look nowhere else: ask the user for paths instead of searching the disk.
+- **The user makes the setup choices** (language, folders, engine, speech model). Ask each question and wait for the answer, even when you already know or find a likely value, such as a model file on the disk: offer it as an option.
 - Never read browser cookies unless the user agrees in this conversation (see "If a download fails").
 
 ## Step 0: Setup (only when needed)
@@ -24,16 +25,17 @@ If they say yes:
 4. When `STATUS: ok`, ask:
    - their native language (`native_language`, e.g. `pt-BR`, `en`). Explain that transcripts and notes stay in the video's language, and that this language is used for the note's file name and whenever they ask for a translation;
    - where to save the permanent notes (default `~/Documents/video-learn`);
-   - whether they want faster, more accurate transcription on their graphics card. If yes, follow [GPU.md](GPU.md), which ends with `"asr": "auto"` and the whisper.cpp keys. If no, record `"asr": "faster-whisper"`;
+   - whether you may look at their graphics card to recommend a speech model. If yes, follow [GPU.md](GPU.md): it analyzes the card, shows the models that fit, and the user picks one. If no, record `"asr": "faster-whisper"` (CPU);
    - and warn that the first CPU transcription downloads a speech model (Whisper "small", about 500 MB) once. This is the only download the script makes besides the video itself; if they refuse, stop.
 5. Write `~/.claude/video-learn.json`. Use forward slashes; omit any key they left at the default:
    ```json
    {
      "python": "<full path of the Python that passed>",
      "native_language": "<e.g. pt-BR>",
-     "asr": "auto or faster-whisper",
-     "whispercpp_bin": "<only with a GPU: full path of whisper-cli>",
-     "whispercpp_model": "<only with a GPU: full path of the ggml model>",
+     "asr": "<auto = whisper.cpp | cuda = NVIDIA | faster-whisper = CPU>",
+     "whispercpp_bin": "<only with auto: full path of whisper-cli>",
+     "whispercpp_model": "<only with auto: full path of the ggml model>",
+     "cuda_model": "<only with cuda: model name, e.g. medium>",
      "ffmpeg": "<path, only if not on PATH>",
      "notes_dir": "<notes folder>",
      "work_dir": "<temporary folder, default: system temp>",
@@ -43,7 +45,9 @@ If they say yes:
    ```
    Tell the user the file exists and that they can edit or delete it to redo the setup.
 
-If Step 1 later fails with `ModuleNotFoundError` or `ffmpeg not found`, the setup changed: tell the user, and offer to check again (asking first, as above).
+To change the speech model later, follow [GPU.md](GPU.md) again and update the file.
+
+If Step 1 prints `SETUP NEEDED`, the file lacks a choice that only the user can make: do the part of Step 0 it names. If Step 1 fails with `ModuleNotFoundError` or `ffmpeg not found`, the setup changed: tell the user, and offer to check again (asking first, as above).
 
 ## Step 1: Run Local Compression
 Never inspect raw video files or load dozens of individual frames. Run the pre-processor on the video path or URL, with `<PYTHON>` from the settings file. Always quote the argument (URLs contain `&` and `?`):
@@ -51,13 +55,18 @@ Never inspect raw video files or load dozens of individual frames. Run the pre-p
 "<PYTHON>" "<SKILL_DIR>/scripts/extract.py" "<VIDEO_PATH_OR_URL>"
 ```
 It prints `READY: <OUT_DIR>/manifest.xml`, `OUT_DIR: <OUT_DIR>` and `KNOWLEDGE_DIR: <KDIR>` (permanent folder `<notes_dir>/<title> - @<handle>`, holding copies of manifest.xml and the grids). Use those exact printed paths below. Other lines:
-- `ASR: <engine> <model> (<device>)`: which engine transcribed, e.g. `whisper.cpp ggml-medium (Vulkan)` or `faster-whisper small (CPU)`. The language is detected automatically.
-- `WARN: whisper.cpp failed (...)` or `WARN: whisper.cpp ... not found`: the GPU engine did not run and the CPU engine took over. Tell the user in one line; if it repeats, offer to check the GPU setup again ([GPU.md](GPU.md)).
+- `ASR: <engine> <model> (<device>)`: which engine transcribed, e.g. `whisper.cpp ggml-medium (Vulkan)`, `faster-whisper medium (CUDA)` or `faster-whisper small (CPU)`. The language is detected automatically.
+- `GPU FAILED: <reason>`: the graphics card engine did not work and the script stopped. See "If the graphics card fails".
 - `WARN: transcription skipped`: the video has no usable audio; continue with the rest.
 
-Every setting can also be given as an environment variable before the command, which wins over the file: `VLEARN_ASR` (`auto` | `whispercpp` | `faster-whisper`), `VLEARN_WHISPERCPP_BIN`, `VLEARN_WHISPERCPP_MODEL`, `VLEARN_WHISPERCPP_TIMEOUT` (seconds; default 120 + 1.5 × video length), `VLEARN_WHISPER_MODEL` (CPU model), `VLEARN_OUT`, `VLEARN_KNOWLEDGE`, `VLEARN_FFMPEG`, `HF_HOME`.
+For one run, an environment variable before the command wins over the file (it does not replace the setup): `VLEARN_ASR` (`auto` | `whispercpp` | `cuda` | `faster-whisper`), `VLEARN_CUDA_MODEL`, `VLEARN_CUDA_TIMEOUT`, `VLEARN_WHISPERCPP_BIN`, `VLEARN_WHISPERCPP_MODEL`, `VLEARN_WHISPERCPP_TIMEOUT` (seconds; default 120 + 1.5 × video length), `VLEARN_WHISPER_MODEL` (CPU model), `VLEARN_OUT`, `VLEARN_KNOWLEDGE`, `VLEARN_FFMPEG`, `HF_HOME`.
 
 For a URL, the video is downloaded (max 720p) to `<OUT_DIR>/source.mp4` first; it is replaced on the next run of the same URL.
+
+### If the graphics card fails
+Tell the user the reason in plain words, and ask: **continue on the CPU, or try to fix the graphics card?** Wait for the answer; the choice is theirs every time. The downloaded video is kept, and `--resume` after the video argument reuses it.
+- **CPU:** say that it is slower, and that the first time it downloads the Whisper "small" model (about 500 MB). Then run the same command with `VLEARN_ASR=faster-whisper` before it and `--resume` at the end. This applies to this video only; afterwards, ask whether to make the CPU the default (`"asr": "faster-whisper"`).
+- **Fix:** follow "If it fails" in [GPU.md](GPU.md), then run the same command with `--resume`.
 
 ### If a download fails
 - Instagram/private/age-restricted ("login required", "rate-limit", "empty media response"): explain that the site wants a login, and ask whether you may use the login cookies of one of their browsers. Only if they agree, re-run with `VLEARN_COOKIES_BROWSER=firefox` (or `edge` / `chrome`) before the command. Chrome/Edge must be fully closed for this; Firefox works while open. Alternatively they can export a cookies file and you pass `VLEARN_COOKIES_FILE="<path>"` (Netscape format).
